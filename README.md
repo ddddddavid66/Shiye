@@ -14,7 +14,13 @@
 
 ![拾页暖白主题，左侧按文件夹整理对话，右侧展示代码高亮和数学公式](docs/reader.png)
 
-## 安装与启动
+## 下载运行
+
+[下载 Linux x86_64 版](https://github.com/ddddddavid66/Shiye/releases/latest)。在 Assets 中选择 `Shiye-v版本号-linux-x86_64.tar.gz`，解压后打开 `Shiye` 文件夹，双击 `shiye` 或在该目录运行 `./shiye`。无需安装 Rust。
+
+推荐 Ubuntu 26.04 或兼容系统。缺少运行库时，在 Ubuntu 26.04 上执行 `sudo apt install libgtk-4-1 libgtksourceview-5-0 fonts-noto-cjk`。GitHub 自动生成的 Source code 压缩包仅包含源码。
+
+## 从源码安装
 
 在 Linux 上准备好 Rust 与 Cargo（支持 Rust 2024）、Git、pkg-config、GTK 4.14+ 和 GtkSourceView 5.18+ 的开发库，以及中文字体。首次构建需要联网下载依赖。
 
