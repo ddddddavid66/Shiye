@@ -29,12 +29,16 @@ jobs:
           test "${GITHUB_REF_NAME#release/}" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
           cargo build --locked --release
           cargo test --locked --release
+          SHIYE_SAMPLE=examples/mixed.md cargo test --locked --release audit_sample -- --ignored
       - name: Package and smoke test
         run: |
           mkdir -p Shiye/docs dist
           install -m755 target/release/shiye Shiye/shiye
           cp README.md THIRD-PARTY-NOTICES.txt Shiye/
           cp docs/reader.png Shiye/docs/
+          cp -r examples Shiye/
+          notes="docs/releases/${GITHUB_REF_NAME#release/}.md"
+          if test -f "$notes"; then cp "$notes" dist/changes.md; else touch dist/changes.md; fi
           tar -czf "dist/Shiye-${GITHUB_REF_NAME#release/}-linux-x86_64.tar.gz" Shiye
           cd dist
           sha256sum *.tar.gz > SHA256SUMS
@@ -46,6 +50,7 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/SHA256SUMS
+            dist/changes.md
           retention-days: 1
   publish:
     needs: build
@@ -61,7 +66,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c SHA256SUMS
-          cat > notes.md <<'NOTES'
+          cp changes.md notes.md
+          cat >> notes.md <<'NOTES'
+
           拾页是一款离线 Markdown 阅读器，适合把 AI 回答保存为本地文件。
 
           **Linux x86_64** · 在 Ubuntu 26.04 上构建。下载下方以 `.tar.gz` 结尾的 Shiye 程序包，解压后运行文件夹里的 `shiye`，无需安装 Rust。GitHub 自动生成的 Source code 只含源码。

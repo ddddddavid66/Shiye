@@ -26,6 +26,7 @@ pub fn css(s: Style) -> String {
         ],
     ][s.theme];
     let fs = s.size;
+    let blue = if s.theme == 2 { "#94c6ff" } else { "#175fb5" };
     let heading = fs + 6;
     let mono = (fs - 2).max(13);
     format!(
@@ -63,9 +64,12 @@ window.reader, .dialog-area {{background:{paper}; color:{ink};font-family:system
 .reader .codebox .meta {{border-bottom:1px solid {rule};padding-bottom:4px;}}
 .reader .source {{font-family:"JetBrains Mono","DejaVu Sans Mono",monospace;font-size:{mono}px;line-height:1.16;}}
 .reader .mathline, .reader .mathline text {{background:transparent;color:{ink};font-size:{fs}px;}}
+.reader separator.fraction-bar {{background:{ink};}}
+.reader .boxed-math {{border:1px solid {ink};padding:4px 8px;}}
 .reader .cell {{border-bottom:1px solid {rule};padding:7px 12px;}}
 .reader .thead {{background:{code};font-weight:700;}}
 .reader popover contents {{background:{paper};color:{ink};}}
+.reader label link,.reader label link:visited {{color:{blue};text-decoration:underline;}}
 .reader selection,.dialog-area selection {{background:{selected};color:{accent};}}
 .reader .swatch {{min-width:15px;min-height:15px;padding:1px;border-radius:50%;border:1px solid {quiet};margin:0 4px;}}
 .reader .warm,.reader .warm:hover {{background:#f1e4cd;color:#252933;}}

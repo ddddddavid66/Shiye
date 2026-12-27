@@ -7,12 +7,48 @@ fn convert(html: &str) -> Option<String> {
             bare_pre_as_code_block: true,
             ..Default::default()
         })
-        .skip_tags(vec![
-            "script", "style", "button", "svg", "noscript", "iframe",
-        ])
+        .skip_tags(vec!["script", "style", "svg", "noscript", "iframe"])
         .add_handler(
-            vec!["span", "div", "math"],
+            vec!["span", "div", "math", "a", "button"],
             |handlers: &dyn Handlers, el: &Element| {
+                // File chips may carry their destination only in a tooltip.
+                if el.tag != "math" {
+                    for key in [
+                        "href",
+                        "data-file-path",
+                        "data-path",
+                        "title",
+                        "data-tooltip",
+                        "aria-label",
+                    ] {
+                        let Some(attr) = el.node.attr(key) else {
+                            continue;
+                        };
+                        let path = attr.trim();
+                        if key == "href"
+                            && (path.starts_with("https://") || path.starts_with("http://"))
+                        {
+                            return handlers.fallback(el);
+                        }
+                        if (path.starts_with('/') || path.starts_with("file:"))
+                            && crate::refs::document(path)
+                            && !path.contains(['<', '>', '\n'])
+                        {
+                            let fallback = path.rsplit('/').next().unwrap_or(path);
+                            let label = handlers.walk_children_content(el.node, el.context);
+                            let label = if label.trim().is_empty() {
+                                fallback
+                            } else {
+                                label.trim()
+                            };
+                            return Some(format!("[{label}](<{path}>)").into());
+                        }
+                    }
+                    if el.tag == "button" {
+                        let text = handlers.walk_children_content(el.node, el.context);
+                        return crate::refs::document(text.trim()).then(|| text.into());
+                    }
+                }
                 let class = el
                     .node
                     .attr("class")
@@ -31,7 +67,10 @@ fn convert(html: &str) -> Option<String> {
                     && let Some(text) = child.text()
                 {
                     let mark = if display { "$$" } else { "$" };
-                    return Some(format!("{mark}{}{mark}", text.trim()).into());
+                    // htmd escapes table separators, which turns a TeX absolute
+                    // value into a norm. Encode both before serializing the cell.
+                    let tex = crate::render::math_bars(text.trim());
+                    return Some(format!("{mark}{tex}{mark}").into());
                 }
                 handlers.fallback(el)
             },
@@ -108,6 +147,9 @@ pub async fn read(cb: gdk::Clipboard) -> Option<String> {
     if formats.contain_mime_type("text/html")
         && let Some(s) = mime(&cb, "text/html").await
         && [
+            "<a ",
+            "<button",
+            "<span",
             "<p",
             "<h",
             "<pre",
@@ -141,4 +183,21 @@ fn from_browser() {
             && !text.contains("Copy"),
         "{text}"
     );
+}
+
+#[test]
+fn file_chips() {
+    let md=convert(r#"<p>阅读 <button title="/home/demo/讲义/第6章线性规划.pptx">第6章线性规划.pptx</button> 和 <button>第7章.pdf</button></p>"#).unwrap();
+    assert!(
+        md.contains("[第6章线性规划.pptx](</home/demo/讲义/第6章线性规划.pptx>)")
+            && md.contains("第7章.pdf"),
+        "{md}"
+    );
+}
+
+#[test]
+fn table_absolute_value() {
+    let html = r#"<table><tr><th>列</th></tr><tr><td><math><annotation encoding="application/x-tex">|r_i|</annotation></math></td></tr></table>"#;
+    let md = convert(html).unwrap();
+    assert!(md.contains(r"$\vert r_i\vert$"), "{md}");
 }

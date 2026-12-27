@@ -274,7 +274,11 @@ impl Ui {
         on(&del, self, move |u| u.remove(i));
         actions.append(&del);
         if !folded && !body.is_empty() {
-            let content = render::body(body, self.style());
+            let content = render::body(
+                body,
+                self.style(),
+                doc.as_ref().unwrap().path.parent().unwrap(),
+            );
             content.set_margin_start(31);
             outer.append(&content)
         }

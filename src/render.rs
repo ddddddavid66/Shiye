@@ -79,7 +79,11 @@ fn code(lang: &str, code: &str, style: Style) -> Panel {
     let outer = Panel::new(Vertical, 8);
     outer.add_css_class("codebox");
     let top = Panel::new(Horizontal, 4);
-    let name = gtk::Label::new(Some(if lang.is_empty() { "代码" } else { lang }));
+    let name = gtk::Label::new(Some(match lang {
+        "text" | "plaintext" | "txt" => "纯文本",
+        "" => "代码",
+        _ => lang,
+    }));
     name.set_xalign(0.);
     name.set_hexpand(true);
     name.set_ellipsize(pango::EllipsizeMode::End);
@@ -171,8 +175,73 @@ fn code(lang: &str, code: &str, style: Style) -> Panel {
     });
     outer
 }
+pub fn math_bars(tex: &str) -> String {
+    tex.replace(r"\|", r"\Vert ")
+        .replace('|', r"\vert ")
+        .trim_end()
+        .into()
+}
+// GFM splits cells before it parses inline math. Protect only math spans,
+// leaving Markdown separators, escaped pipes and code fragments untouched.
 fn normalize_math(text: &str) -> String {
-    if !text.contains(r"\[") && !text.contains(r"\(") {
+    let text = normalize_delimiters(text);
+    if (!text.contains('|') && !text.contains(r"\\[")) || !text.contains('$') {
+        return text;
+    }
+    let mut result = String::new();
+    let mut prev = 0;
+    for (event, range) in Parser::new_ext(&text, Options::ENABLE_MATH).into_offset_iter() {
+        if !matches!(event, InlineMath(_) | DisplayMath(_)) {
+            continue;
+        }
+        let raw = &text[range.clone()];
+        let bars = raw.contains('|') && !raw.contains('\n');
+        if !bars && !raw.contains(r"\\[") {
+            continue;
+        }
+        result.push_str(&text[prev..range.start]);
+        let fixed = default_row_spacing(raw);
+        if bars {
+            let body = fixed.trim_end_matches('$');
+            result.push_str(&math_bars(body));
+            result.push_str(&fixed[body.len()..]);
+        } else {
+            result.push_str(&fixed);
+        }
+        prev = range.end;
+    }
+    if prev == 0 {
+        return text;
+    }
+    result.push_str(&text[prev..]);
+    result
+}
+// latex-rust treats optional row spacing as literal matrix entries.
+// Use its default spacing for dimensions, preserving actual bracketed values.
+fn default_row_spacing(raw: &str) -> String {
+    let mut out = String::new();
+    for (i, chunk) in raw.split(r"\\").enumerate() {
+        if i > 0 {
+            out.push_str(r"\\");
+            if let Some((size, rest)) = chunk.strip_prefix('[').and_then(|v| v.split_once(']'))
+                && ["pt", "em", "ex", "mm", "cm", "in", "px", "mu"]
+                    .iter()
+                    .any(|unit| {
+                        size.trim()
+                            .strip_suffix(unit)
+                            .is_some_and(|n| n.trim().parse::<f32>().is_ok_and(f32::is_finite))
+                    })
+            {
+                out.push_str(rest);
+                continue;
+            }
+        }
+        out.push_str(chunk);
+    }
+    out
+}
+fn normalize_delimiters(text: &str) -> String {
+    if !text.contains(r"\[") && !text.contains(r"\(") && !text.contains(r"\{") {
         return text.into();
     }
     let mut s = String::new();
@@ -205,9 +274,42 @@ fn replace_pairs(s: &str) -> String {
         t.push_str(left);
         s = t
     }
+    // pulldown-cmark rejects math delimiters at mismatched brace depths.
+    // Repair only when the corrected expression actually parses.
+    if s.contains(r"\{") {
+        let mut last = 0;
+        let mut copied = 0;
+        let mut repaired = String::new();
+        for (i, _) in s.match_indices('$') {
+            if last == 0 || i <= last {
+                last = i + 1;
+                continue;
+            }
+            let part = &s[last..i];
+            if part.len() <= 2048
+                && part.contains(r"\{")
+                && part.trim_end().ends_with('}')
+                && let Some(fixed) = crate::cjk::repair(part.trim_end())
+            {
+                repaired.push_str(&s[copied..last]);
+                copied = i;
+                repaired.push_str(&fixed);
+                repaired.push_str(&part[part.trim_end().len()..]);
+            }
+            last = i + 1;
+        }
+        if !repaired.is_empty() {
+            repaired.push_str(&s[copied..]);
+            return repaired;
+        }
+    }
     s
 }
-fn paragraph(markup: &str, pics: &mut Vec<gdk::Texture>, style: Style) -> gtk::Widget {
+enum InlineObject {
+    Texture(gdk::Texture),
+    Mixed(gtk::Widget),
+}
+fn paragraph(markup: &str, pics: &mut Vec<InlineObject>, style: Style) -> gtk::Widget {
     if pics.is_empty() {
         let l = label(markup);
         l.add_css_class("prose");
@@ -224,22 +326,132 @@ fn paragraph(markup: &str, pics: &mut Vec<gdk::Texture>, style: Style) -> gtk::W
     v.add_css_class("mathline");
     let b = v.buffer();
     let mut it = b.end_iter();
-    b.insert_markup(&mut it, markup);
+    // TextBuffer accepts Pango markup but not GtkLabel's <a> extension.
+    // Embed live link labels at their original positions among the formulas.
+    let mut links = Vec::new();
+    let mut rest = markup;
+    let mut clean = String::new();
+    while let Some((before, tail)) = rest.split_once("<a ") {
+        let Some((link, after)) = tail.split_once("</a>") else {
+            break;
+        };
+        clean.push_str(before);
+        clean.push('\u{fdd0}');
+        links.push(label(&format!("<a {link}</a>")));
+        rest = after;
+    }
+    clean.push_str(rest);
+    b.insert_markup(&mut it, &clean);
+    // Replace each marker exactly once. Searching text after inserting
+    // embedded objects can shift offsets because the objects are skipped.
+    let mut links = links.into_iter();
+    let mut objects = pics.drain(..);
     let mut it = b.start_iter();
-    for tex in pics.drain(..) {
-        if let Some((mut start, mut end)) =
-            it.forward_search("\u{fffc}", gtk::TextSearchFlags::TEXT_ONLY, None)
-        {
-            b.delete(&mut start, &mut end);
-            b.insert_paintable(&mut start, &tex);
-            it = start;
+    while !it.is_end() {
+        let offset = it.offset();
+        let mut end = it;
+        end.forward_char();
+        match it.char() {
+            '\u{fdd0}' if links.len() > 0 => {
+                let link = links.next().unwrap();
+                b.delete(&mut it, &mut end);
+                let anchor = b.create_child_anchor(&mut it);
+                link.set_hexpand(false);
+                link.set_wrap(false);
+                v.add_child_at_anchor(&link, &anchor);
+            }
+            '\u{fffc}' if objects.len() > 0 => {
+                b.delete(&mut it, &mut end);
+                match objects.next().unwrap() {
+                    InlineObject::Texture(tex) => b.insert_paintable(&mut it, &tex),
+                    InlineObject::Mixed(widget) => {
+                        let anchor = b.create_child_anchor(&mut it);
+                        v.add_child_at_anchor(&widget, &anchor);
+                    }
+                }
+            }
+            _ => {
+                it = end;
+                continue;
+            }
         }
+        it = b.iter_at_offset(offset + 1);
     }
     v.upcast()
 }
-pub fn body(src: &str, style: Style) -> Panel {
+fn math_part(part: &crate::cjk::Part, style: Style) -> Option<gtk::Widget> {
+    use crate::cjk::Part;
+    let w = match part {
+        Part::Text(s) => {
+            let l = label(&format!("<span size=\"120%\">{s}</span>"));
+            l.set_wrap(false);
+            l.set_hexpand(false);
+            l.upcast::<gtk::Widget>()
+        }
+        Part::Tex(s) => {
+            let img = gtk::Picture::for_paintable(&math(s, style, true)?);
+            img.set_can_shrink(false);
+            img.upcast()
+        }
+        Part::Row(parts) => {
+            let row = Panel::new(Horizontal, 3);
+            for p in parts {
+                row.append(&math_part(p, style)?);
+            }
+            row.upcast()
+        }
+        Part::Fraction(a, b) => {
+            let frac = Panel::new(Vertical, 2);
+            let top = math_part(a, style)?;
+            let bottom = math_part(b, style)?;
+            top.set_halign(gtk::Align::Center);
+            bottom.set_halign(gtk::Align::Center);
+            frac.append(&top);
+            let bar = gtk::Separator::new(Horizontal);
+            bar.add_css_class("fraction-bar");
+            frac.append(&bar);
+            frac.append(&bottom);
+            frac.upcast()
+        }
+    };
+    w.set_valign(gtk::Align::Center);
+    Some(w)
+}
+fn table_view(grid: &gtk::Grid) -> gtk::ScrolledWindow {
+    // A vertical Never policy measures wrapped labels at their minimum width.
+    // Use the width actually assigned by the horizontal viewport instead.
+    let sw = scroll(grid);
+    sw.set_vscrollbar_policy(gtk::PolicyType::External);
+    grid.set_valign(gtk::Align::Start);
+    sw.set_height_request(grid.measure(Vertical, 660).0.max(1));
+    let view = sw.downgrade();
+    let grid = grid.downgrade();
+    sw.hadjustment().connect_page_size_notify(move |_| {
+        let view = view.clone();
+        let grid = grid.clone();
+        glib::idle_add_local_once(move || {
+            if let (Some(view), Some(grid)) = (view.upgrade(), grid.upgrade()) {
+                let width = grid
+                    .width()
+                    .max(view.width())
+                    .max(grid.measure(Horizontal, -1).0);
+                let h = grid.measure(Vertical, width).0;
+                if h > 0 && view.height_request() != h {
+                    view.set_height_request(h)
+                }
+            }
+        });
+    });
+    sw
+}
+pub fn body(src: &str, style: Style, dir: &std::path::Path) -> Panel {
+    let blue = if style.theme == 2 {
+        "#94c6ff"
+    } else {
+        "#175fb5"
+    };
     let out = Panel::new(Vertical, 12);
-    let text = normalize_math(src);
+    let text = normalize_math(&crate::refs::citations(src));
     let opts = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_MATH
@@ -251,10 +463,15 @@ pub fn body(src: &str, style: Style) -> Panel {
     let mut quoted = 0usize;
     let mut table = gtk::Grid::new();
     let (mut row, mut col) = (0, 0);
-    let mut link = false;
+    let mut link = "";
     let mut cell = false;
+    let mut alignments = Vec::new();
+    let mut scripts: Vec<&str> = Vec::new();
     macro_rules! flush {
         () => {
+            while let Some(close) = scripts.pop() {
+                buf.push_str(close);
+            }
             if !buf.trim().is_empty() {
                 let w = paragraph(&buf, &mut pics, style);
                 if quoted > 0 {
@@ -289,6 +506,23 @@ pub fn body(src: &str, style: Style) -> Panel {
                 buf.clear()
             }
             Text(t) if language.is_some() => buf.push_str(&t),
+            Text(t) if link.is_empty() => buf.push_str(&crate::refs::annotate(&t, blue, true, dir)),
+            InlineHtml(t)
+                if matches!(t.to_ascii_lowercase().as_str(), "<br>" | "<br/>" | "<br />") =>
+            {
+                buf.push('\n')
+            }
+            InlineHtml(t)
+                if matches!(t.as_ref(), "<sup>" | "<sub>")
+                    && text.contains(&format!("</{}", &t[1..])) =>
+            {
+                scripts.push(if &*t == "<sup>" { "</sup>" } else { "</sub>" });
+                buf.push_str(&t);
+            }
+            InlineHtml(t) if scripts.last().copied() == Some(t.as_ref()) => {
+                scripts.pop();
+                buf.push_str(&t);
+            }
             Text(t) | Html(t) | InlineHtml(t) => buf.push_str(&esc(&t)),
             SoftBreak | HardBreak => buf.push('\n'),
             Start(Tag::Heading { level, .. }) => {
@@ -301,7 +535,7 @@ pub fn body(src: &str, style: Style) -> Panel {
             }
             End(TagEnd::Heading(_)) => {
                 buf.push_str("</span>");
-                flush!()
+                flush!();
             }
             Start(Tag::Emphasis) => buf.push_str("<i>"),
             End(TagEnd::Emphasis) => buf.push_str("</i>"),
@@ -309,23 +543,28 @@ pub fn body(src: &str, style: Style) -> Panel {
             End(TagEnd::Strong) => buf.push_str("</b>"),
             Start(Tag::Strikethrough) => buf.push_str("<s>"),
             End(TagEnd::Strikethrough) => buf.push_str("</s>"),
-            Start(Tag::Link { dest_url, .. }) => {
-                link = pics.is_empty()
-                    && (dest_url.starts_with("https://") || dest_url.starts_with("http://"));
-                if link {
-                    buf.push_str(&format!("<a href=\"{}\">", esc(&dest_url)))
+            Start(Tag::Link {
+                dest_url, title, ..
+            }) => {
+                if title.as_ref() == "shiye-file" || crate::refs::presentation(&dest_url) {
+                    buf.push_str(crate::refs::icon(&dest_url));
                 }
+                let (close, open) = crate::refs::start(&dest_url, blue, true, dir);
+                link = close;
+                buf.push_str(&open);
             }
             End(TagEnd::Link) => {
-                if link {
-                    buf.push_str("</a>");
-                    link = false
-                }
+                buf.push_str(link);
+                link = "";
             }
             Start(Tag::Image { dest_url, .. }) => {
                 buf.push_str(&format!("〔图片 {}  ", esc(&dest_url)))
             }
             End(TagEnd::Image) => buf.push('〕'),
+            Code(t) if !link.is_empty() => buf.push_str(&esc(&t)),
+            Code(t) if crate::refs::document(&t) => {
+                buf.push_str(&crate::refs::annotate(&t, blue, true, dir))
+            }
             Code(t) => {
                 let (bg, fg) = [
                     ("#f4f1e9", "#a03922"),
@@ -352,7 +591,7 @@ pub fn body(src: &str, style: Style) -> Panel {
                 }
             }
             End(TagEnd::Item | TagEnd::Paragraph | TagEnd::HtmlBlock) => {
-                flush!()
+                flush!();
             }
             TaskListMarker(v) => buf.push_str(if v { "☑ " } else { "☐ " }),
             Start(Tag::BlockQuote(_)) => {
@@ -367,7 +606,8 @@ pub fn body(src: &str, style: Style) -> Panel {
                 flush!();
                 out.append(&gtk::Separator::new(Horizontal))
             }
-            Start(Tag::Table(_)) => {
+            Start(Tag::Table(a)) => {
+                alignments = a;
                 flush!();
                 table = gtk::Grid::new();
                 table.add_css_class("sheet");
@@ -377,12 +617,43 @@ pub fn body(src: &str, style: Style) -> Panel {
             Start(Tag::TableCell) => cell = true,
             End(TagEnd::TableCell) => {
                 cell = false;
+                while let Some(close) = scripts.pop() {
+                    buf.push_str(close);
+                }
                 let w = paragraph(&buf, &mut pics, style);
                 w.add_css_class("cell");
                 if row == 0 {
                     w.add_css_class("thead")
                 }
-                w.set_size_request(110, -1);
+                let align = alignments
+                    .get(col as usize)
+                    .copied()
+                    .unwrap_or(pulldown_cmark::Alignment::None);
+                let x = match align {
+                    pulldown_cmark::Alignment::Right => 1.,
+                    pulldown_cmark::Alignment::Center => 0.5,
+                    _ => 0.,
+                };
+                if let Some(l) = w.downcast_ref::<gtk::Label>() {
+                    l.set_xalign(x);
+                }
+                if let Some(v) = w.downcast_ref::<gtk::TextView>() {
+                    v.set_justification(if x == 1. {
+                        gtk::Justification::Right
+                    } else if x == 0.5 {
+                        gtk::Justification::Center
+                    } else {
+                        gtk::Justification::Left
+                    });
+                }
+                w.set_size_request(
+                    if alignments.len() >= 6 {
+                        if col == 0 { 100 } else { 48 }
+                    } else {
+                        110
+                    },
+                    -1,
+                );
                 table.attach(&w, col, row, 1, 1);
                 buf.clear();
                 col += 1
@@ -391,19 +662,100 @@ pub fn body(src: &str, style: Style) -> Panel {
                 col = 0;
                 row += 1
             }
-            End(TagEnd::Table) => out.append(&scroll(&table)),
+            End(TagEnd::Table) => out.append(&table_view(&table)),
             InlineMath(s) => {
-                if !buf.contains("<a ")
+                if let Some(m) = crate::cjk::markup(&s) {
+                    buf.push_str(&m);
+                } else if link.is_empty()
+                    && let Some(part) = crate::cjk::mixed(&s)
+                    && let Some(w) = math_part(
+                        &part,
+                        Style {
+                            size: style.size - 3,
+                            ..style
+                        },
+                    )
+                {
+                    w.set_tooltip_text(Some(&s));
+                    pics.push(InlineObject::Mixed(w));
+                    buf.push('\u{fffc}')
+                } else if link.is_empty()
                     && let Some(t) = math(&s, style, false)
                 {
-                    pics.push(t);
+                    pics.push(InlineObject::Texture(t));
                     buf.push('\u{fffc}')
                 } else {
                     buf.push_str(&esc(&format!("{}{s}{}", "$", "$")))
                 }
             }
             DisplayMath(s) => {
-                if !buf.contains("<a ")
+                if !cell
+                    && !buf.contains('<')
+                    && let Some(cases) = crate::cjk::cases(&s)
+                {
+                    flush!();
+                    let grid = gtk::Grid::new();
+                    grid.set_column_spacing(12);
+                    grid.set_row_spacing(5);
+                    grid.set_halign(gtk::Align::Center);
+                    grid.set_tooltip_text(Some(&s));
+                    let count = cases.rows.len() as i32;
+                    let field = |m: &str| {
+                        let l = label(&format!("<span size=\"120%\">{m}</span>"));
+                        l.set_wrap(false);
+                        l
+                    };
+                    grid.attach(&field(&cases.prefix), 0, 0, 1, count);
+                    grid.attach(
+                        &label(&format!("<span size=\"{}%\">{{</span>", count * 145)),
+                        1,
+                        0,
+                        1,
+                        count,
+                    );
+                    for (i, row) in cases.rows.iter().enumerate() {
+                        for (j, m) in row.iter().enumerate() {
+                            let w = math_part(m, style).unwrap_or_else(|| label(&esc(&s)).upcast());
+                            grid.attach(&w, j as i32 + 2, i as i32, 1, 1);
+                        }
+                    }
+                    out.append(&scroll(&grid));
+                } else if let Some(m) = crate::cjk::markup(&s) {
+                    if !buf.contains('<') && !cell {
+                        flush!();
+                        let l = label(&format!("<span size=\"125%\">{m}</span>"));
+                        if s.trim().starts_with(r"\boxed{") {
+                            l.add_css_class("boxed-math");
+                            l.set_halign(gtk::Align::Center);
+                        }
+                        l.set_xalign(0.5);
+                        l.set_justify(gtk::Justification::Center);
+                        l.set_margin_top(12);
+                        l.set_margin_bottom(12);
+                        l.set_tooltip_text(Some(&s));
+                        out.append(&l);
+                    } else {
+                        buf.push_str(&m)
+                    }
+                } else if link.is_empty()
+                    && let Some(part) = crate::cjk::mixed(&s)
+                    && let Some(w) = math_part(&part, style)
+                {
+                    if s.trim().starts_with(r"\boxed{") {
+                        w.add_css_class("boxed-math");
+                    }
+                    w.set_halign(gtk::Align::Center);
+                    w.set_tooltip_text(Some(&s));
+                    if cell || buf.contains('<') {
+                        pics.push(InlineObject::Mixed(w));
+                        buf.push('\u{fffc}');
+                    } else {
+                        flush!();
+                        w.set_margin_top(6);
+                        w.set_margin_bottom(6);
+                        out.append(&scroll(&w));
+                    }
+                } else if link.is_empty()
                     && let Some(t) = math(&s, style, true)
                 {
                     if !buf.contains('<') && !cell {
@@ -414,7 +766,7 @@ pub fn body(src: &str, style: Style) -> Panel {
                         img.set_tooltip_text(Some(&s));
                         out.append(&scroll(&img))
                     } else {
-                        pics.push(t);
+                        pics.push(InlineObject::Texture(t));
                         buf.push('\u{fffc}')
                     }
                 } else {
@@ -443,7 +795,72 @@ mod tests {
         assert!(formula(r"\invalidfoo{", s, true).is_none());
     }
     #[test]
+    fn matrix_spacing_and_math_pipes() {
+        let src = r"$$\begin{pmatrix}1\\[4pt]2\\[x]\end{pmatrix}$$";
+        assert_eq!(
+            normalize_math(src),
+            r"$$\begin{pmatrix}1\\2\\[x]\end{pmatrix}$$"
+        );
+        let text = normalize_math("| $|x|$ | $P(A|B)$ |\n|---|---|\n| a | b |");
+        let parts = Parser::new_ext(&text, Options::ENABLE_TABLES | Options::ENABLE_MATH)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|p| matches!(p, Start(Tag::TableCell)))
+                .count(),
+            4
+        );
+        assert_eq!(
+            parts.iter().filter(|p| matches!(p, InlineMath(_))).count(),
+            2
+        );
+    }
+    #[test]
     fn delimiters() {
         assert_eq!(normalize_math(r"\(a\) 与 \[b\]"), "$a$ 与 $$b$$");
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Run with SHIYE_SAMPLE set to a local Markdown file"]
+fn audit_sample() {
+    let src = std::fs::read_to_string(std::env::var_os("SHIYE_SAMPLE").unwrap()).unwrap();
+    let text = normalize_math(&crate::refs::citations(&src));
+    let mut counts = [0; 5];
+    let mut failures = 0;
+    for e in Parser::new_ext(
+        &text,
+        Options::ENABLE_TABLES
+            | Options::ENABLE_MATH
+            | Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TASKLISTS,
+    ) {
+        let display = matches!(e, DisplayMath(_));
+        match e {
+            DisplayMath(s) | InlineMath(s) => {
+                counts[display as usize] += 1;
+                if crate::cjk::cases(&s).is_none()
+                    && crate::cjk::markup(&s).is_none()
+                    && crate::cjk::mixed(&s).is_none()
+                    && (s.chars().any(|c| ('一'..='龥').contains(&c))
+                        || formula(&s, Style { theme: 0, size: 16 }, display).is_none())
+                {
+                    println!("CHECK {s}");
+                    failures += 1;
+                }
+            }
+            Start(Tag::Table(_)) => counts[2] += 1,
+            Start(Tag::CodeBlock(_)) => counts[3] += 1,
+            Start(Tag::Heading { .. }) => counts[4] += 1,
+            Text(t) if t.contains('$') || t.contains("**") => println!("literal {t}"),
+            _ => (),
+        }
+    }
+    println!("inline, display, tables, code, headings = {counts:?}");
+    if src.trim() == include_str!("../examples/mixed.md").trim() {
+        assert_eq!(counts, [22, 11, 4, 1, 7]);
+    }
+    assert_eq!(failures, 0);
 }

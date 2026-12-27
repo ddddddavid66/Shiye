@@ -74,3 +74,7 @@ cargo clippy --release --all-targets -- -D warnings
 ```sh
 xvfb-run -a sh -c 'GDK_BACKEND=x11 GSK_RENDERER=cairo GDK_DISABLE=gl,vulkan SHIYE_ISOLATED_DISPLAY="$DISPLAY" cargo test --release roundtrip -- --ignored --nocapture'
 ```
+
+## 文件引用
+
+有蓝色下划线的文件名可以点击，悬停可查看路径。只有蓝色文字表示没有可用的链接。阅读器识别网页地址、常见文档的绝对路径、file URI 和相对于当前 Markdown 文件的路径。复制网页内容时会尝试保留文件按钮中的路径。若原文只有文件名，可以把文件放在对话所在目录后重新打开，或在回答编辑窗口中写成 `[讲义.pptx](</完整路径/讲义.pptx>)`。

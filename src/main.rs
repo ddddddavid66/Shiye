@@ -1,6 +1,8 @@
+mod cjk;
 mod clipboard;
 mod files;
 mod reading;
+mod refs;
 mod render;
 mod store;
 mod style;

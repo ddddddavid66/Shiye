@@ -67,6 +67,39 @@ fn roundtrip() {
     u.cfg.borrow_mut().dir = dir.clone();
     u.expand_current();
     u.refresh();
+    table_regression(&u);
+    fs::write(dir.join("第3章动态规划.pptx"), "").unwrap();
+    let example = r#"## 0-1 背包
+
+~~~text
+这个物品我要不要拿？
+~~~
+
+$$\max\{不拿的价值,拿了之后的价值}$$
+
+课件来源：:codex-file-citation{path="第3章动态规划.pptx" purpose="source"}"#;
+    let example = example.replace(
+        "第3章动态规划.pptx",
+        dir.join("第3章动态规划.pptx").to_str().unwrap(),
+    );
+    u.insert(example, true);
+    wait();
+    snapshot(&u, "knapsack.png");
+    {
+        let row = u.rows.borrow()[0].first_child().unwrap();
+        let body = row.last_child().unwrap();
+        let link = body.last_child().unwrap().downcast::<Label>().unwrap();
+        assert!(
+            link.label().contains("href=\"file:///")
+                && link.text().matches("🅟").count() == 1
+                && !link.text().contains("codex-file")
+                && link.text().contains("第3章动态规划.pptx"),
+            "{}",
+            link.label()
+        );
+        let equation = link.prev_sibling().unwrap().downcast::<Label>().unwrap();
+        assert_eq!(equation.text(), "max{不拿的价值, 拿了之后的价值}");
+    }
     let sample = r#"## 为什么要用异步编程？
 
 假设你要同时下载三张图片。同步程序会等第一张下载完成，再开始第二张。**异步程序可以利用等待的时间**，先把另外两个请求也发出去。
@@ -106,7 +139,7 @@ $$\begin{pmatrix} 1&2\\3&4\end{pmatrix}$$
 $$\bogus{1}$$"#;
     let cb = WidgetExt::clipboard(&u.win);
     cb.set_text(sample);
-    u.paste(false);
+    u.paste(true);
     wait();
     assert_eq!(u.blocks().len(), 1);
     cb.set_text(math);
@@ -263,4 +296,221 @@ $$\bogus{1}$$"#;
     assert!(u.doc.borrow().is_none());
     assert!(u.cfg.borrow().file.is_none());
     u.win.close();
+}
+
+fn table_regression(u: &App) {
+    fs::write(u.cfg.borrow().dir.join("第6章线性规划.pptx"), "").unwrap();
+    let md = r#"## 一、这一章到底在学什么？
+
+|PPT 页码|内容|需要掌握的知识|
+|---|---|---|
+|1～3|动态规划基本思想|为什么要动态规划|
+|4～15|矩阵连乘问题|如何划分子问题、寻找最小值|
+|16～18|动态规划基本要素|最优子结构、重叠子问题、备忘录|
+|19～24|最长公共子序列|如何根据两个序列建立二维表|
+|25～34|0-1 背包问题|如何进行选择、填表和回溯|
+|35～38|资源分配问题|如何分配有限资源|
+|39|作业|课后练习|
+
+我把你的 [第6章线性规划.pptx](<./第6章线性规划.pptx>) 全部看了一遍，共 29 页。
+
+只有文件名时：第7章动态规划.pptx，也能看出文件类型。"#;
+    u.insert(md.into(), true);
+    wait();
+    snapshot(u, "table.png");
+    let row = u.rows.borrow()[0].first_child().unwrap();
+    let body = row.last_child().unwrap();
+    let table = body.first_child().unwrap();
+    let next = table.next_sibling().unwrap();
+    let grid = table
+        .clone()
+        .downcast::<gtk::ScrolledWindow>()
+        .unwrap()
+        .child()
+        .unwrap()
+        .first_child()
+        .unwrap();
+    let gap = next.compute_bounds(&body).unwrap().y() as i32
+        - grid.measure(gtk::Orientation::Vertical, grid.width()).0;
+    println!(
+        "TABLE {}x{} grid {}x{} gap {}",
+        table.width(),
+        table.height(),
+        grid.width(),
+        grid.height(),
+        gap
+    );
+    assert!((10..=14).contains(&gap), "unexpected gap {gap}");
+
+    let text = next.clone().downcast::<Label>().unwrap();
+    assert!(text.label().contains("href=\"file:///"));
+    let fallback = next.next_sibling().unwrap().downcast::<Label>().unwrap();
+    for l in [&text, &fallback] {
+        assert_eq!(l.text().matches('🅟').count(), 1);
+    }
+    assert!(fallback.label().contains("foreground=") && !fallback.label().contains("href="));
+    for width in [790, 1110] {
+        u.win.set_default_size(width, 790);
+        wait();
+        let gap = next.compute_bounds(&body).unwrap().y() as i32
+            - grid.measure(gtk::Orientation::Vertical, grid.width()).0;
+        println!("TABLE resized width {} gap {}", grid.width(), gap);
+        assert!((10..=14).contains(&gap), "resize gap {gap}");
+    }
+}
+
+#[test]
+#[ignore = "Read a local Markdown sample in an isolated GTK display"]
+fn sample_ui() {
+    gtk::init().unwrap();
+    let app = gtk::Application::builder()
+        .application_id("io.local.Shiye.Sample")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let temp = tempfile::Builder::new()
+        .prefix("学习笔记")
+        .rand_bytes(0)
+        .tempdir_in(base.path())
+        .unwrap();
+    let u = Ui::build(&app, Config::default(), temp.path().join("config.json"));
+    u.cfg.borrow_mut().root = temp.path().into();
+    u.cfg.borrow_mut().dir = temp.path().into();
+    let src = fs::read_to_string(std::env::var_os("SHIYE_SAMPLE").unwrap()).unwrap();
+    assert_eq!(
+        std::env::var("DISPLAY").unwrap(),
+        std::env::var("SHIYE_ISOLATED_DISPLAY").unwrap()
+    );
+    let cb = WidgetExt::clipboard(&u.win);
+    cb.set_text(&src);
+    u.paste(true);
+    wait();
+    assert_eq!(u.blocks()[0].trim(), src.trim());
+    u.save();
+    let cfg = Config::read(&temp.path().join("config.json")).unwrap();
+    u.win.close();
+    drop(u);
+    wait();
+    let u = Ui::build(&app, cfg, temp.path().join("config.json"));
+    wait();
+    assert_eq!(u.blocks()[0].trim(), src.trim());
+    wait();
+    wait();
+    snapshot(&u, "sample.png");
+    let body = u.rows.borrow()[0]
+        .first_child()
+        .unwrap()
+        .last_child()
+        .unwrap();
+
+    fn inspect(w: &gtk::Widget, counts: &mut [usize; 5]) {
+        if w.has_css_class("sheet") {
+            counts[0] += 1;
+            let sw = w.ancestor(gtk::ScrolledWindow::static_type()).unwrap();
+            assert!(
+                (sw.height() - w.height()).abs() <= 2,
+                "height of table {}",
+                counts[0]
+            );
+        }
+        if w.has_css_class("codebox") {
+            counts[1] += 1;
+            return;
+        }
+        if w.is::<gtk::Picture>() {
+            counts[2] += 1;
+        }
+        if let Some(v) = w.downcast_ref::<gtk::TextView>() {
+            let b = v.buffer();
+            let mut it = b.start_iter();
+            while !it.is_end() {
+                if it.paintable().is_some() {
+                    counts[3] += 1;
+                }
+                it.forward_char();
+            }
+            let visible = b.text(&b.start_iter(), &b.end_iter(), true);
+            assert!(
+                !visible.contains(['\u{fdd0}', '\u{fffc}', '$']),
+                "{visible}"
+            );
+        }
+        if let Some(l) = w.downcast_ref::<Label>() {
+            assert!(!l.text().replace("$HOME", "").contains('$'), "{}", l.text());
+        }
+        if (w.is::<Label>() || w.is::<gtk::Grid>()) && w.tooltip_text().is_some() {
+            counts[4] += 1;
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            inspect(&c, counts);
+        }
+    }
+    let mut counts = [0; 5];
+    inspect(&body, &mut counts);
+    println!("tables, code, display pictures, inline pictures, mixed formulas = {counts:?}");
+    let mut item = body.first_child();
+    let mut table = 0;
+    while let Some(w) = item {
+        item = w.next_sibling();
+        let inner = w.first_child().and_then(|c| c.first_child());
+        let tooltip = w.tooltip_text().or_else(|| inner.as_ref()?.tooltip_text());
+        let name = if inner.is_some_and(|g| g.has_css_class("sheet")) {
+            table += 1;
+            format!("table{table}")
+        } else if let Some(t) = tooltip {
+            if t.contains("bmatrix") {
+                "matrix".into()
+            } else if t.contains("infty") {
+                "integral".into()
+            } else if t.contains("cases") {
+                "cases".into()
+            } else if t.contains("均值") || t.contains("时间复杂度") {
+                "boxed".into()
+            } else if t.contains("需要") {
+                "times".into()
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        if table > 4 {
+            continue;
+        }
+        let y = w.compute_bounds(&u.page).unwrap().y();
+        u.scroll.vadjustment().set_value(y as f64 - 100.);
+        wait();
+        snapshot(&u, &format!("{name}.png"));
+    }
+
+    if src.trim() == include_str!("../examples/mixed.md").trim() {
+        assert_eq!(counts[0], 4);
+        assert_eq!(counts[3], 21);
+        let html = r#"<h2>网页复制</h2><p><a href="https://example.org/">示例</a> 的均值 <span class="katex"><math><annotation encoding="application/x-tex">\bar x=\frac83</annotation></math><span>重复内容</span></span></p><table><thead><tr><th>指标</th><th>公式</th></tr></thead><tbody><tr><td>误差</td><td><math><annotation encoding="application/x-tex">|r_i|</annotation></math></td></tr></tbody></table>"#;
+        let provider = gdk::ContentProvider::for_bytes(
+            "text/html",
+            &glib::Bytes::from_static(html.as_bytes()),
+        );
+        cb.set_content(Some(&provider)).unwrap();
+        u.paste(false);
+        wait();
+        let blocks = u.blocks();
+        assert_eq!(blocks.len(), 2);
+        println!("HTML paste {}", blocks[1]);
+        assert!(!blocks[1].contains("重复内容"));
+        assert!(blocks[1].contains(r"$\vert r_i\vert$"));
+        u.scroll
+            .vadjustment()
+            .set_value(u.scroll.vadjustment().upper());
+        wait();
+        snapshot(&u, "html.png");
+        u.appearance(2, Some(2));
+        wait();
+        u.scroll.vadjustment().set_value(0.);
+        wait();
+        snapshot(&u, "night-test.png");
+    }
 }
