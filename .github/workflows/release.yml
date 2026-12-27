@@ -2,6 +2,8 @@ name: Linux release
 on:
   push:
     tags: ['v*']
+    branches: ['release/v*']
+
 permissions:
   contents: read
 jobs:
@@ -16,12 +18,15 @@ jobs:
           curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup.sh
           sh /tmp/rustup.sh -y --profile minimal --default-toolchain 1.101.0
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - id: version
+        run: echo "tag=${GITHUB_REF_NAME#release/}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v6
         with:
+          ref: refs/tags/${{ steps.version.outputs.tag }}
           persist-credentials: false
       - name: Build and test
         run: |
-          test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          test "${GITHUB_REF_NAME#release/}" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
           cargo build --locked --release
           cargo test --locked --release
       - name: Package and smoke test
@@ -30,7 +35,7 @@ jobs:
           install -m755 target/release/shiye Shiye/shiye
           cp README.md THIRD-PARTY-NOTICES.txt Shiye/
           cp docs/reader.png Shiye/docs/
-          tar -czf "dist/Shiye-$GITHUB_REF_NAME-linux-x86_64.tar.gz" Shiye
+          tar -czf "dist/Shiye-${GITHUB_REF_NAME#release/}-linux-x86_64.tar.gz" Shiye
           cd dist
           sha256sum *.tar.gz > SHA256SUMS
           tar -xzf *.tar.gz
@@ -65,4 +70,4 @@ jobs:
 
           首次打开先选择保存目录。复制回答后按 **Ctrl+V** 保存或追加，按 **Ctrl+Shift+V** 另建文件。支持代码高亮、数学公式、三种主题和阅读位置恢复。
           NOTES
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "拾页 Shiye $GITHUB_REF_NAME · Linux x86_64" --notes-file notes.md *.tar.gz SHA256SUMS
+          gh release create "${GITHUB_REF_NAME#release/}" --repo "$GITHUB_REPOSITORY" --verify-tag --title "拾页 Shiye ${GITHUB_REF_NAME#release/} · Linux x86_64" --notes-file notes.md *.tar.gz SHA256SUMS
