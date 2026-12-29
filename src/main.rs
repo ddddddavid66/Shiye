@@ -1,11 +1,18 @@
+mod chat;
 mod cjk;
 mod clipboard;
 mod files;
+mod history;
+mod outline;
+mod pi;
 mod reading;
 mod refs;
 mod render;
+mod select;
 mod store;
 mod style;
+mod viewport;
+mod workspace;
 use gtk::{Align, Box as Panel, Button, Label, Orientation::*, gdk, gio, glib, pango, prelude::*};
 use render::Style;
 use std::{
@@ -20,6 +27,8 @@ use store::{Config, Document, Position};
 type App = Rc<Ui>;
 struct Ui {
     win: gtk::ApplicationWindow,
+    chat: chat::Side,
+    selection: select::Selection,
     config_path: PathBuf,
     cfg: RefCell<Config>,
     doc: RefCell<Option<Document>>,
@@ -28,6 +37,8 @@ struct Ui {
     brand: Panel,
     open_sidebar: Button,
     tree: Panel,
+    workspace: workspace::Workspace,
+    outline: outline::Outline,
     expanded: RefCell<HashSet<PathBuf>>,
     rootname: Label,
     file: Label,
@@ -39,9 +50,11 @@ struct Ui {
     page: Panel,
     scroll: gtk::ScrolledWindow,
     rows: RefCell<Vec<Panel>>,
+    viewport: viewport::Viewport,
     folded: RefCell<Vec<usize>>,
     revision: Cell<u64>,
     restoring: Cell<bool>,
+    restore_id: Cell<u64>,
 }
 fn panel(o: gtk::Orientation, n: i32, class: &str) -> Panel {
     let p = Panel::new(o, n);
@@ -142,27 +155,6 @@ impl Ui {
         flexible(&file);
         head.append(&folder);
         head.append(&file);
-        let menu = gtk::MenuButton::builder()
-            .icon_name("view-more-symbolic")
-            .tooltip_text("对话文件操作")
-            .build();
-        let pop = gtk::Popover::new();
-        let commands = panel(Vertical, 4, "");
-        let rename = row_button("document-edit-symbolic", "重命名…");
-        let relocate = row_button("folder-symbolic", "移动到文件夹…");
-        let trash = row_button("user-trash-symbolic", "移到回收站…");
-        for b in [&rename, &relocate, &trash] {
-            commands.append(b);
-            let pop = pop.downgrade();
-            b.connect_clicked(move |_| {
-                if let Some(p) = pop.upgrade() {
-                    p.popdown()
-                }
-            });
-        }
-        pop.set_child(Some(&commands));
-        menu.set_popover(Some(&pop));
-        head.append(&menu);
         let minus = Button::with_label("A−");
         let plus = Button::with_label("A+");
         let zoom = label("16", "quiet");
@@ -181,6 +173,12 @@ impl Ui {
                 b
             })
             .collect();
+        let outline = outline::Outline::new();
+        outline.toggle.set_valign(Align::Center);
+        head.append(&outline.toggle);
+        let history = Button::with_label("侧边聊天");
+        history.set_valign(Align::Center);
+        head.append(&history);
         let controls = gtk::WindowControls::new(gtk::PackType::End);
         head.append(&controls);
         let shell = panel(Horizontal, 0, "");
@@ -241,7 +239,13 @@ impl Ui {
         if let Some(v) = scroll.child().and_downcast::<gtk::Viewport>() {
             v.set_scroll_to_focus(false)
         }
-        main.append(&scroll);
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&scroll));
+        let selection = select::Selection::new(&overlay);
+        main.append(&overlay);
+        let chat = chat::Side::new(history, &path);
+        shell.append(&outline.panel);
+        shell.append(&chat.panel);
         let foot = panel(Horizontal, 8, "foot");
         let count = label("", "");
         let status = label("", "status");
@@ -255,6 +259,8 @@ impl Ui {
         let u = Rc::new(Self {
             win,
             config_path: path,
+            chat,
+            selection,
             cfg: RefCell::new(c),
             doc: RefCell::new(None),
             css,
@@ -262,6 +268,8 @@ impl Ui {
             brand,
             open_sidebar,
             tree,
+            workspace: workspace::Workspace::new(tree_scroll),
+            outline,
             expanded: RefCell::new(HashSet::new()),
             rootname,
             file,
@@ -273,17 +281,20 @@ impl Ui {
             page,
             scroll,
             rows: RefCell::new(vec![]),
+            viewport: Default::default(),
             folded: RefCell::new(vec![]),
             revision: Cell::new(0),
             restoring: Cell::new(false),
+            restore_id: Cell::default(),
         });
+        u.selection_setup();
+        u.chat_setup();
         on(&hide, &u, |u| u.toggle_side());
         on(&u.open_sidebar, &u, |u| u.toggle_side());
         on(&choose, &u, |u| u.choose(None));
         on(&refresh, &u, |u| u.refresh());
-        on(&rename, &u, |u| u.rename());
-        on(&relocate, &u, |u| u.move_file());
-        on(&trash, &u, |u| u.trash());
+        u.setup_workspace();
+        u.setup_outline();
         on(&add_folder, &u, |u| u.mkdir());
         on(&new, &u, |u| u.paste(true));
         on(&minus, &u, |u| u.appearance(-1, None));
@@ -295,10 +306,15 @@ impl Ui {
         key.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(&u);
         key.connect_key_pressed(move |_, key, _, mods| {
+            if key == gdk::Key::Escape && weak.upgrade().is_some_and(|u| u.workspace.cancel()) {
+                return glib::Propagation::Stop;
+            }
             if mods.contains(gdk::ModifierType::CONTROL_MASK)
                 && let Some(u) = weak.upgrade()
             {
                 match key.to_lower() {
+                    gdk::Key::a | gdk::Key::c if u.copy_key(key.to_lower()) => {}
+                    gdk::Key::v if u.editing_chat() => return glib::Propagation::Proceed,
                     gdk::Key::v => u.paste(mods.contains(gdk::ModifierType::SHIFT_MASK)),
                     gdk::Key::q => u.win.close(),
                     gdk::Key::o => u.choose(None),
@@ -315,24 +331,13 @@ impl Ui {
         let weak = Rc::downgrade(&u);
         u.win.connect_close_request(move |_| {
             if let Some(u) = weak.upgrade() {
+                u.close_chat();
                 u.remember();
                 u.save();
             }
             glib::Propagation::Proceed
         });
-        let weak = Rc::downgrade(&u);
-        u.scroll.vadjustment().connect_value_changed(move |_| {
-            if let Some(u) = weak.upgrade()
-                && !u.restoring.get()
-            {
-                let w = Rc::downgrade(&u);
-                glib::idle_add_local_once(move || {
-                    if let Some(u) = w.upgrade() {
-                        u.scrolled()
-                    }
-                });
-            }
-        });
+        u.setup_viewport();
         let weak = Rc::downgrade(&u);
         u.scroll.hadjustment().connect_page_size_notify(move |adj| {
             if let Some(u) = weak.upgrade() {
@@ -399,17 +404,19 @@ impl Ui {
         }
         self.apply_style();
         self.rebuild(None);
+        self.draw_chat();
         self.save()
     }
     fn show_side(&self) {
-        let yes = self.cfg.borrow().sidebar;
+        let yes = self.cfg.borrow().sidebar && !self.chat.collapsed.get();
         self.sidebar.set_visible(yes);
         self.brand.set_visible(yes);
         self.open_sidebar.set_visible(!yes)
     }
     fn toggle_side(self: &App) {
         self.remember();
-        let side = self.cfg.borrow().sidebar;
+        let side = self.sidebar.is_visible();
+        self.chat.collapsed.set(false);
         self.cfg.borrow_mut().sidebar = !side;
         self.show_side();
         self.restore_position(None);
@@ -470,5 +477,7 @@ fn main() -> glib::ExitCode {
     });
     app.run()
 }
+#[cfg(test)]
+mod performance;
 #[cfg(test)]
 mod smoke;

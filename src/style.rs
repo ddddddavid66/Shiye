@@ -46,6 +46,16 @@ window.reader, .dialog-area {{background:{paper}; color:{ink};font-family:system
 .reader .nav button {{min-height:26px;}}
 .reader .nav button image {{color:{quiet};}}
 .reader .nav button.active image {{color:{accent};}}
+.reader .nav button.moving {{opacity:0.45;}}
+.reader .nav button.drop-here,.reader .nav button.drop-here:hover {{background:{selected};color:{accent};outline:1px solid {accent};outline-offset:-2px;}}
+.reader .nav button.drop-here image {{color:{accent};}}
+.reader .outline {{background:{paper};}}
+.reader .outline-title {{color:{quiet};font-weight:600;font-size:13px;}}
+.reader .outline button {{padding:5px 8px;font-size:13px;border-radius:0 6px 6px 0;}}
+.reader .outline button.active {{box-shadow:inset 2px 0 {accent};}}
+.reader .outline .grip {{background:linear-gradient(to right,transparent 5px,{rule} 5px,{rule} 6px,transparent 6px);}}
+.reader .outline .grip box {{background:{rule};border-radius:3px;}}
+.reader .outline .grip:hover box,.reader .outline .grip:active box {{background:{accent};}}
 .reader .quiet,.reader .meta,.reader .foot {{color:{quiet};font-size:12px;}}
 .reader .foot {{border-top:1px solid {rule};padding:10px 18px;}}
 .reader .status {{color:{ok};}}
@@ -76,6 +86,25 @@ window.reader, .dialog-area {{background:{paper}; color:{ink};font-family:system
 .reader .cool,.reader .cool:hover {{background:#e5eefc;color:#252933;}}
 .reader .night,.reader .night:hover {{background:#2c303a;color:#faf5ea;}}
 .reader .chosen {{outline:1px solid {accent};outline-offset:2px;}}
+.reader .select-menu {{background:{paper};border:1px solid {rule};border-radius:10px;padding:3px;box-shadow:0 3px 9px alpha({ink},0.12);font-size:13px;}}
+.reader .referenced {{background:{selected};color:{accent};}}
+.reader .ask {{color:{accent};font-weight:600;font-size:13px;}}
+.reader .chat {{background:{side};color:{ink};border-left:1px solid {rule};padding:12px;}}
+.reader .chat-head {{padding:0 1px 5px;}}
+.reader .chat-title {{font-weight:700;font-size:16px;}}
+.reader .chat-tabs button,.reader .chat-head button {{font-size:13px;}}
+.reader .chat-body {{padding:4px 5px 8px;}}
+.reader .chat-question {{font-weight:650;font-size:15px;}}
+.reader .chat .citation {{background:{paper};padding:9px 11px;}}
+.reader .chat .citation:hover {{background:{over};}}
+.reader .chat .chip {{background:{side};padding:2px 4px 2px 9px;border-radius:6px;font-size:13px;}}
+.reader .chat .composer {{padding:9px;background:{paper};border:1px solid {rule};border-radius:12px;}}
+.reader .composer:focus-within {{border-color:{accent};}}
+.reader .composer textview, .reader .composer textview text,.reader .chat entry {{background:{paper};color:{ink};caret-color:{ink};}}
+.reader .composer .placeholder {{color:{quiet};}}
+.reader .composer menubutton {{font-size:13px;}}
+.reader .chat button.send {{background:{accent};color:{paper};padding:5px 16px;font-weight:600;}}
+.reader .chat button.send:hover {{background:mix({accent},{ink},0.18);}}
 .reader .empty {{font-size:16px;color:{quiet};}}
 .reader .empty .title{{color:{ink};font-size:24px;}}
 .dialog-area textview,.dialog-area textview text,.dialog-area entry {{background:{code};color:{ink};font-size:{fs}px;caret-color:{ink};}}

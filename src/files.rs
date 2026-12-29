@@ -8,6 +8,7 @@ impl Ui {
         }
     }
     pub fn refresh(self: &App) {
+        self.workspace.clear();
         clear(&self.tree);
         let c = self.cfg.borrow();
         let root = c.root.clone();
@@ -26,6 +27,7 @@ impl Ui {
         drop(c);
         if root.is_dir() {
             let home = row_button("user-home-symbolic", "主目录");
+            self.workspace.register(&home, &root, true);
             on(&home, self, move |u| u.select_dir(root.clone()));
             self.tree.append(&home);
             let root = self.cfg.borrow().root.clone();
@@ -80,6 +82,7 @@ impl Ui {
                 b.add_css_class("active")
             }
             b.set_margin_start((depth * 14).min(84));
+            self.workspace.register(&b, &p, !is_file);
             let dest = p.clone();
             on(&b, self, move |u| {
                 if is_file {
@@ -149,6 +152,7 @@ impl Ui {
                 );
                 drop(c);
                 self.doc.replace(Some(doc));
+                self.viewport.sections.borrow_mut().clear();
                 self.expand_current();
                 self.refresh();
                 self.rebuild(None);
@@ -223,6 +227,7 @@ impl Ui {
         let mut doc = self.doc.borrow_mut();
         let d = doc.as_mut().ok_or(io::Error::other("请先打开文件"))?;
         d.commit(blocks)?;
+        self.viewport.sections.borrow_mut().clear();
         drop(doc);
         self.rebuild(focus);
         self.status("已保存到本地");
@@ -409,54 +414,41 @@ impl Ui {
             },
         )
     }
-    pub fn rename(self: &App) {
-        let Some(path) = self.cfg.borrow().file.clone() else {
-            self.error("请先打开一篇对话");
-            return;
-        };
-        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+    pub fn rename(self: &App, path: PathBuf) {
+        let stem = path.file_stem().unwrap().to_string_lossy();
+        let src = path.clone();
         self.prompt(
             "重命名对话",
-            "文件将保留 .md 后缀",
+            &format!("重命名「{}」，保留文件扩展名", name(&path)),
             &stem,
             false,
             "重命名",
             move |u, t| {
-                let n = format!("{}.md", store::filename(t.trim_end_matches(".md")));
-                if name(&path) == n {
+                if src.file_stem().is_some_and(|v| v == t.as_str()) {
                     return Ok(());
                 }
-                u.remember();
-                if path.with_file_name(&n).exists() {
-                    return Err(io::Error::other("已存在同名文件"));
-                }
-                let dest = gio::File::for_path(&path)
-                    .set_display_name(&n, None::<&gio::Cancellable>)
-                    .map_err(io::Error::other)?
-                    .path()
-                    .ok_or(io::Error::other("路径不可用"))?;
-                let mut c = u.cfg.borrow_mut();
-                if let Some(pos) = c.progress.remove(&path) {
-                    c.progress.insert(dest.clone(), pos);
-                }
-                drop(c);
-                u.doc.replace(None);
-                u.open(dest);
-                Ok(())
+                let stem = Path::new(&t);
+                let title = if stem
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("md"))
+                {
+                    &t[..t.len() - 3]
+                } else {
+                    &t
+                };
+                let dest = src.with_file_name(format!(
+                    "{}.{}",
+                    store::filename(title),
+                    src.extension().unwrap().to_string_lossy()
+                ));
+                u.move_to(&src, dest)
             },
         )
     }
-}
-
-impl Ui {
-    pub fn move_file(self: &App) {
-        let Some(path) = self.cfg.borrow().file.clone() else {
-            self.error("请先打开一篇对话");
-            return;
-        };
+    pub fn move_file(self: &App, path: PathBuf) {
         let root = self.cfg.borrow().root.clone();
         let dialog = gtk::FileDialog::builder()
-            .title("在资料目录中选择目标文件夹")
+            .title(format!("将「{}」移到文件夹", name(&path)))
             .initial_folder(&gio::File::for_path(&root))
             .accept_label("移到这里")
             .build();
@@ -465,12 +457,8 @@ impl Ui {
             let (Some(u), Ok(folder)) = (w.upgrade(), r) else {
                 return;
             };
-            let Some(dest) = folder
-                .path()
-                .and_then(|p| p.canonicalize().ok())
-                .filter(|p| p.starts_with(&root))
-            else {
-                u.error("请选择当前资料目录内的文件夹");
+            let Some(dest) = folder.path().and_then(|p| p.canonicalize().ok()) else {
+                u.error("请选择本地文件夹");
                 return;
             };
             if let Err(e) = u.relocate(&path, &dest) {
@@ -479,14 +467,45 @@ impl Ui {
         });
     }
     pub(crate) fn relocate(self: &App, path: &Path, dir: &Path) -> io::Result<()> {
-        let new = dir.join(path.file_name().unwrap());
+        self.move_to(path, dir.join(path.file_name().unwrap()))
+    }
+    fn check_source(&self, path: &Path) -> io::Result<bool> {
+        let cfg = self.cfg.borrow();
+        if !path.is_file()
+            || !path.starts_with(&cfg.root)
+            || path.canonicalize()? != path
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
+            return Err(io::Error::other("文件已移动或不在当前资料目录内"));
+        }
+        let active = cfg.file.as_deref() == Some(path);
+        if active {
+            self.doc
+                .borrow()
+                .as_ref()
+                .ok_or(io::Error::other("文件已关闭"))?
+                .check()?;
+        }
+        Ok(active)
+    }
+    fn move_to(self: &App, path: &Path, new: PathBuf) -> io::Result<()> {
+        let active = self.check_source(path)?;
+        let dir = new.parent().unwrap();
+        if !dir.is_dir() || !dir.starts_with(&self.cfg.borrow().root) || dir.canonicalize()? != dir
+        {
+            return Err(io::Error::other("请选择当前资料目录内的文件夹"));
+        }
         if new == path {
             return Ok(());
         }
-        if self.cfg.borrow().file.as_deref() != Some(path) {
-            return Err(io::Error::other("当前文件已切换"));
+        if new.try_exists()? || new.is_symlink() {
+            return Err(io::Error::other("目标文件夹已有同名文件，未覆盖"));
         }
-        self.remember();
+        if active {
+            self.remember()
+        }
         gio::File::for_path(path)
             .move_(
                 &gio::File::for_path(&new),
@@ -496,19 +515,32 @@ impl Ui {
             )
             .map_err(io::Error::other)?;
         let mut c = self.cfg.borrow_mut();
+        c.progress.remove(&new);
         if let Some(pos) = c.progress.remove(path) {
             c.progress.insert(new.clone(), pos);
         }
+        if active {
+            c.file = Some(new.clone());
+            c.dir = dir.into();
+            self.doc.borrow_mut().as_mut().unwrap().path = new.clone();
+        }
         drop(c);
-        self.doc.replace(None);
-        self.open(new);
+        self.status(&format!("已保存到 {}", new.display()));
+        self.move_chats(path, Some(&new));
+        self.expanded.borrow_mut().extend(
+            dir.ancestors()
+                .take_while(|a| a.starts_with(&self.cfg.borrow().root))
+                .map(Path::to_owned),
+        );
+        self.refresh();
+        // Relative Markdown links now resolve against a different directory.
+        if active && path.parent() != Some(dir) {
+            self.rebuild(None);
+        }
+        self.save();
         Ok(())
     }
-    pub fn trash(self: &App) {
-        let Some(path) = self.cfg.borrow().file.clone() else {
-            self.error("请先打开一篇对话");
-            return;
-        };
+    pub fn trash(self: &App, path: PathBuf) {
         let alert = gtk::AlertDialog::builder()
             .message(format!("将「{}」移到回收站？", name(&path)))
             .detail("此操作会移动整个本地 Markdown 文件。")
@@ -521,22 +553,33 @@ impl Ui {
         alert.choose(Some(&self.win), None::<&gio::Cancellable>, move |r| {
             if matches!(r, Ok(1))
                 && let Some(u) = weak.upgrade()
-                && u.cfg.borrow().file.as_ref() == Some(&path)
+                && let Err(e) = u.trash_file(&path)
             {
-                let check = u.doc.borrow().as_ref().unwrap().check();
-                if let Err(e) = check.and_then(|_| {
-                    gio::File::for_path(&path)
-                        .trash(None::<&gio::Cancellable>)
-                        .map_err(io::Error::other)
-                }) {
-                    u.error(&format!("未删除：{e}"));
-                    return;
-                }
-                u.doc.replace(None);
-                u.cfg.borrow_mut().progress.remove(&path);
-                u.select_dir(path.parent().unwrap().to_owned());
-                u.status("已移到回收站");
+                u.error(&format!("未删除：{e}"));
             }
         })
+    }
+    pub(crate) fn trash_file(self: &App, path: &Path) -> io::Result<()> {
+        let active = self.check_source(path)?;
+        gio::File::for_path(path)
+            .trash(None::<&gio::Cancellable>)
+            .map_err(|e| {
+                if e.matches(gio::IOErrorEnum::NotSupported) {
+                    io::Error::other("此位置不支持系统回收站，原文件已保留")
+                } else {
+                    io::Error::other(e)
+                }
+            })?;
+        self.cfg.borrow_mut().progress.remove(path);
+        if active {
+            self.doc.replace(None);
+            self.select_dir(path.parent().unwrap().into());
+        } else {
+            self.refresh();
+            self.save();
+        }
+        self.status("已移到回收站");
+        self.move_chats(path, None);
+        Ok(())
     }
 }

@@ -1,6 +1,6 @@
 use super::*;
 
-fn split_heading(s: &str) -> (String, &str) {
+pub(crate) fn split_heading(s: &str) -> (String, &str) {
     let s = s.trim_start_matches('\n');
     let line = s.lines().next().unwrap_or_default();
     let raw = line.trim_start_matches('#');
@@ -21,7 +21,7 @@ fn split_heading(s: &str) -> (String, &str) {
 }
 
 impl Ui {
-    fn point(&self) -> (usize, f64) {
+    pub(crate) fn point(&self) -> (usize, f64) {
         let y = self.scroll.vadjustment().value();
         let rows = self.rows.borrow();
         for (i, w) in rows.iter().enumerate() {
@@ -44,12 +44,25 @@ impl Ui {
         let p = Position {
             index,
             fraction,
+            segment: self.segment(index),
             folded: self.folded.borrow().clone(),
         };
         self.cfg.borrow_mut().progress.insert(path, p);
     }
     pub fn restore_position(self: &App, focus: Option<usize>) {
-        let rev = self.revision.get();
+        self.restore_target(focus, None);
+    }
+    pub(crate) fn restore_target(self: &App, focus: Option<usize>, heading: Option<usize>) {
+        self.restore_segment(focus, heading, None);
+    }
+    pub fn restore_segment(
+        self: &App,
+        focus: Option<usize>,
+        heading: Option<usize>,
+        requested: Option<usize>,
+    ) {
+        let rev = self.restore_id.get().wrapping_add(1);
+        self.restore_id.set(rev);
         let weak = Rc::downgrade(self);
         let pos = self
             .cfg
@@ -63,42 +76,85 @@ impl Ui {
             .min(self.rows.borrow().len().saturating_sub(1));
         let frac = if focus.is_some() { 0. } else { pos.fraction };
         self.restoring.set(true);
-        self.materialize(i, i);
+        if self.rows.borrow().is_empty() {
+            self.restoring.set(false);
+            return;
+        }
+        let segment =
+            if let Some(j) = requested.or_else(|| heading.and_then(|k| self.outline.segment(k))) {
+                Some((j, 0.))
+            } else if focus.is_none() {
+                pos.segment
+            } else {
+                None
+            };
+        let section = self.viewport.sections.borrow();
+        let j = segment.map_or_else(
+            || section[i].estimate(frac),
+            |(j, _)| j.min(section[i].pieces.len() - 1),
+        );
+        drop(section);
+        self.viewport.anchor.take();
+        self.viewport.end_before_resize.take();
+        self.update_view(Some((i, j)));
         let frames = Cell::new(0);
         self.page.add_tick_callback(move |_, _| {
             let Some(u) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if rev != u.revision.get() {
+            if rev != u.restore_id.get() {
                 return glib::ControlFlow::Break;
             }
             frames.set(frames.get() + 1);
             let frames = frames.get();
             if frames > 1 {
-                let pos = u
-                    .rows
-                    .borrow()
-                    .get(i)
-                    .map(|w| {
-                        w.compute_bounds(&u.page)
-                            .map_or(0., |a| a.y() as f64 + frac * a.height() as f64)
+                let pos = heading
+                    .and_then(|k| u.outline.top(k, &u.page))
+                    .map(|y| (y - 18.).max(0.))
+                    .or_else(|| {
+                        let (j, delta) = segment?;
+                        let w = u.viewport.sections.borrow()[i].part(j)?;
+                        Some(
+                            f64::from(w.compute_bounds(&u.page)?.y())
+                                + if heading.is_some() { -18. } else { delta },
+                        )
                     })
-                    .unwrap_or(0.);
+                    .unwrap_or_else(|| {
+                        u.rows
+                            .borrow()
+                            .get(i)
+                            .map(|w| {
+                                w.compute_bounds(&u.page)
+                                    .map_or(0., |a| a.y() as f64 + frac * a.height() as f64)
+                            })
+                            .unwrap_or(0.)
+                    });
                 u.scroll.vadjustment().set_value(pos);
             }
-            if frames >= 4 {
+            if frames >= 8 {
                 u.restoring.set(false);
                 u.remember();
+                u.queue_view();
+                if let Some(k) = heading {
+                    u.outline.activate(Some(k))
+                } else {
+                    u.track_heading()
+                }
                 return glib::ControlFlow::Break;
             }
             glib::ControlFlow::Continue
         });
     }
     pub fn rebuild(self: &App, focus: Option<usize>) {
+        self.selection.hide();
+        self.init_view();
         self.revision.set(self.revision.get() + 1);
+        self.restore_id.set(self.restore_id.get().wrapping_add(1));
         self.restoring.set(true);
         self.rows.borrow_mut().clear();
         clear(&self.page);
+        self.sync_chat();
+        self.build_outline();
         let n = self.doc.borrow().as_ref().map_or(0, |d| d.blocks.len());
         self.count.set_text(&format!("{n} 个内容块"));
         if n == 0 {
@@ -148,56 +204,21 @@ impl Ui {
             return;
         }
         let mut rows = self.rows.borrow_mut();
-        for _ in 0..n {
+        for i in 0..n {
             let p = panel(Vertical, 0, "");
-            p.set_height_request(190);
+            let h = if self.folded.borrow().contains(&i) {
+                80
+            } else {
+                self.viewport.sections.borrow()[i].height() + 95
+            };
+            p.set_height_request(h);
             self.page.append(&p);
             rows.push(p)
         }
         drop(rows);
         self.restore_position(focus)
     }
-    // Keep section heights as placeholders when scrolling far away from an answer.
-    pub fn materialize(self: &App, first: usize, last: usize) {
-        let rows = self.rows.borrow();
-        let n = rows.len();
-        for (i, p) in rows.iter().enumerate() {
-            if n <= 16 || (i >= first.saturating_sub(3) && i <= last + 5) {
-                if p.first_child().is_none() {
-                    p.set_height_request(-1);
-                    p.append(&self.answer(i, n))
-                }
-            } else if p.first_child().is_some()
-                && (i + 8 < first || i > last + 10)
-                && p.height() > 0
-            {
-                let h = p.height();
-                p.set_height_request(h);
-                clear(p)
-            }
-        }
-    }
-    pub fn scrolled(self: &App) {
-        if self.restoring.get() || self.rows.borrow().len() <= 16 {
-            return;
-        }
-        let (first, _) = self.point();
-        let a = self.scroll.vadjustment();
-        let bottom = a.value() + a.page_size();
-        let last = self
-            .rows
-            .borrow()
-            .iter()
-            .enumerate()
-            .skip(first)
-            .find(|(_, p)| {
-                p.compute_bounds(&self.page)
-                    .is_some_and(|a| a.y() as f64 > bottom)
-            })
-            .map_or(self.rows.borrow().len(), |(i, _)| i);
-        self.materialize(first, last);
-    }
-    fn answer(self: &App, i: usize, n: usize) -> Panel {
+    pub(crate) fn answer(self: &App, i: usize, n: usize) -> Panel {
         let doc = self.doc.borrow();
         let src = &doc.as_ref().unwrap().blocks[i];
         let (mut title, body) = split_heading(src);
@@ -274,11 +295,20 @@ impl Ui {
         on(&del, self, move |u| u.remove(i));
         actions.append(&del);
         if !folded && !body.is_empty() {
-            let content = render::body(
-                body,
-                self.style(),
-                doc.as_ref().unwrap().path.parent().unwrap(),
-            );
+            let mut sections = self.viewport.sections.borrow_mut();
+            let section = &mut sections[i];
+            let content = if section.is_long() {
+                section.mount()
+            } else {
+                let content = section.draw(
+                    0,
+                    self.style(),
+                    doc.as_ref().unwrap().path.parent().unwrap(),
+                );
+                section.single(&content);
+                self.outline.attach(i, 0, &content);
+                content
+            };
             content.set_margin_start(31);
             outer.append(&content)
         }

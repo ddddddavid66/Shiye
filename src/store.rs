@@ -13,6 +13,7 @@ const BOUNDARY: &str = "\n\n---\n\n<!-- shiye:answer -->\n\n";
 pub struct Position {
     pub index: usize,
     pub fraction: f64,
+    pub segment: Option<(usize, f64)>,
     pub folded: Vec<usize>,
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -24,6 +25,8 @@ pub struct Config {
     pub theme: usize,
     pub size: i32,
     pub sidebar: bool,
+    pub outline: bool,
+    pub outline_width: i32,
     pub width: i32,
     pub height: i32,
     pub progress: BTreeMap<PathBuf, Position>,
@@ -37,6 +40,8 @@ impl Default for Config {
             theme: 0,
             size: 16,
             sidebar: true,
+            outline: true,
+            outline_width: 214,
             width: 1110,
             height: 790,
             progress: BTreeMap::new(),
@@ -63,7 +68,7 @@ impl Config {
         atomic(p, &serde_json::to_vec_pretty(self)?, false)
     }
 }
-fn atomic(path: &Path, data: &[u8], new: bool) -> io::Result<()> {
+pub(crate) fn atomic(path: &Path, data: &[u8], new: bool) -> io::Result<()> {
     let mut tmp = NamedTempFile::new_in(path.parent().unwrap())?;
     tmp.write_all(data)?;
     if !new && let Ok(m) = path.metadata() {
@@ -247,6 +252,7 @@ mod tests {
             Position {
                 index: 3,
                 fraction: 0.31,
+                segment: None,
                 folded: vec![1],
             },
         );

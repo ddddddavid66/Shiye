@@ -2,7 +2,7 @@ use gtk::{Box as Panel, Orientation::*, gdk, glib, pango, prelude::*};
 use latex_rust::{Color, Dim, MathFont, MathStyle, PngOptions};
 use pulldown_cmark::{CodeBlockKind, Event::*, Options, Parser, Tag, TagEnd};
 use sourceview5::prelude::BufferExt;
-use std::cell::OnceCell;
+use std::{borrow::Cow, cell::OnceCell};
 
 #[derive(Clone, Copy)]
 pub struct Style {
@@ -14,7 +14,11 @@ fn esc(s: &str) -> String {
 }
 
 thread_local! {static FONT:OnceCell<Option<MathFont>>=const{OnceCell::new()};}
+#[cfg(test)]
+thread_local! { pub static RENDERS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
 fn formula(src: &str, style: Style, display: bool) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    RENDERS.set(RENDERS.get() + 1);
     if src.len() > 2048 || src.matches('{').count() > 96 {
         return None;
     }
@@ -53,9 +57,28 @@ fn formula(src: &str, style: Style, display: bool) -> Option<Vec<u8>> {
         latex_rust::render_png(&tree, font, &opts).ok()
     })
 }
+// Only index live images. A cache entry never owns the texture or its pixel buffer.
+type TextureKey = (String, i32, bool, bool);
+thread_local! {
+    static IMAGES: std::cell::RefCell<std::collections::HashMap<TextureKey,glib::WeakRef<gdk::Texture>>> = Default::default();
+}
 fn math(s: &str, style: Style, display: bool) -> Option<gdk::Texture> {
+    let key = (s.trim().to_owned(), style.size, style.theme == 2, display);
+    if let Some(t) = IMAGES.with_borrow(|m| m.get(&key).and_then(|v| v.upgrade())) {
+        return Some(t);
+    }
+
     let data = std::panic::catch_unwind(|| formula(s, style, display)).ok()??;
-    gdk::Texture::from_bytes(&glib::Bytes::from_owned(data)).ok()
+    let t = gdk::Texture::from_bytes(&glib::Bytes::from_owned(data)).ok()?;
+    IMAGES.with_borrow_mut(|m| {
+        if m.len() >= 128 {
+            m.retain(|_, v| v.upgrade().is_some());
+        }
+        if m.len() < 128 {
+            m.insert(key, t.downgrade());
+        }
+    });
+    Some(t)
 }
 fn label(markup: &str) -> gtk::Label {
     let l = gtk::Label::builder()
@@ -183,8 +206,8 @@ pub fn math_bars(tex: &str) -> String {
 }
 // GFM splits cells before it parses inline math. Protect only math spans,
 // leaving Markdown separators, escaped pipes and code fragments untouched.
-fn normalize_math(text: &str) -> String {
-    let text = normalize_delimiters(text);
+fn normalize_math<'a>(text: impl Into<Cow<'a, str>>) -> Cow<'a, str> {
+    let text = normalize_delimiters(text.into());
     if (!text.contains('|') && !text.contains(r"\\[")) || !text.contains('$') {
         return text;
     }
@@ -214,7 +237,7 @@ fn normalize_math(text: &str) -> String {
         return text;
     }
     result.push_str(&text[prev..]);
-    result
+    result.into()
 }
 // latex-rust treats optional row spacing as literal matrix entries.
 // Use its default spacing for dimensions, preserving actual bracketed values.
@@ -240,13 +263,13 @@ fn default_row_spacing(raw: &str) -> String {
     }
     out
 }
-fn normalize_delimiters(text: &str) -> String {
+fn normalize_delimiters(text: Cow<'_, str>) -> Cow<'_, str> {
     if !text.contains(r"\[") && !text.contains(r"\(") && !text.contains(r"\{") {
-        return text.into();
+        return text;
     }
-    let mut s = String::new();
+    let mut s = String::with_capacity(text.len());
     let mut last = 0;
-    for (event, r) in Parser::new(text).into_offset_iter() {
+    for (event, r) in Parser::new(&text).into_offset_iter() {
         if matches!(event, Code(_) | Start(Tag::CodeBlock(_))) && r.start >= last {
             s.push_str(&replace_pairs(&text[last..r.start]));
             s.push_str(&text[r.clone()]);
@@ -254,13 +277,16 @@ fn normalize_delimiters(text: &str) -> String {
         }
     }
     s.push_str(&replace_pairs(&text[last..]));
-    s
+    s.into()
 }
-fn replace_pairs(s: &str) -> String {
-    let mut s = s.to_owned();
+fn replace_pairs(s: &str) -> Cow<'_, str> {
+    let mut s = Cow::Borrowed(s);
     for (a, b, d) in [(r"\[", r"\]", "$$"), (r"\(", r"\)", "$")] {
-        let mut t = String::new();
-        let mut left = s.as_str();
+        if !s.contains(a) {
+            continue;
+        }
+        let mut t = String::with_capacity(s.len());
+        let mut left = s.as_ref();
         while let Some((pre, tail)) = left.split_once(a) {
             let Some((inside, post)) = tail.split_once(b) else {
                 break;
@@ -272,7 +298,7 @@ fn replace_pairs(s: &str) -> String {
             left = post;
         }
         t.push_str(left);
-        s = t
+        s = Cow::Owned(t)
     }
     // pulldown-cmark rejects math delimiters at mismatched brace depths.
     // Repair only when the corrected expression actually parses.
@@ -300,13 +326,13 @@ fn replace_pairs(s: &str) -> String {
         }
         if !repaired.is_empty() {
             repaired.push_str(&s[copied..]);
-            return repaired;
+            return repaired.into();
         }
     }
     s
 }
 enum InlineObject {
-    Texture(gdk::Texture),
+    Texture(gdk::Texture, String),
     Mixed(gtk::Widget),
 }
 fn paragraph(markup: &str, pics: &mut Vec<InlineObject>, style: Style) -> gtk::Widget {
@@ -316,6 +342,8 @@ fn paragraph(markup: &str, pics: &mut Vec<InlineObject>, style: Style) -> gtk::W
         return l.upcast();
     }
     let v = gtk::TextView::builder()
+        // These read-only formula runs never need preedit or an external IM client.
+        .im_module("gtk-im-context-simple")
         .editable(false)
         .cursor_visible(false)
         .wrap_mode(gtk::WrapMode::WordChar)
@@ -363,7 +391,17 @@ fn paragraph(markup: &str, pics: &mut Vec<InlineObject>, style: Style) -> gtk::W
             '\u{fffc}' if objects.len() > 0 => {
                 b.delete(&mut it, &mut end);
                 match objects.next().unwrap() {
-                    InlineObject::Texture(tex) => b.insert_paintable(&mut it, &tex),
+                    InlineObject::Texture(tex, src) => {
+                        b.insert_paintable(&mut it, &tex);
+                        let name = format!("shiye-tex:{src}");
+                        if let Some(tag) = b
+                            .tag_table()
+                            .lookup(&name)
+                            .or_else(|| b.create_tag(Some(&name), &[]))
+                        {
+                            b.apply_tag(&tag, &b.iter_at_offset(offset), &it);
+                        }
+                    }
                     InlineObject::Mixed(widget) => {
                         let anchor = b.create_child_anchor(&mut it);
                         v.add_child_at_anchor(&widget, &anchor);
@@ -377,6 +415,22 @@ fn paragraph(markup: &str, pics: &mut Vec<InlineObject>, style: Style) -> gtk::W
         }
         it = b.iter_at_offset(offset + 1);
     }
+    // A TextView can report zero height until the first width allocation.
+    // Re-measure after mapping so embedded math does not collapse to a blank line.
+    v.connect_map(|v| {
+        let frame = std::cell::Cell::new(0);
+        v.add_tick_callback(move |view, _| {
+            frame.set(frame.get() + 1);
+            if view.width() > 0 && view.height() == 0 {
+                view.queue_resize();
+            }
+            if frame.get() >= 3 {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    });
     v.upcast()
 }
 fn math_part(part: &crate::cjk::Part, style: Style) -> Option<gtk::Widget> {
@@ -444,18 +498,30 @@ fn table_view(grid: &gtk::Grid) -> gtk::ScrolledWindow {
     });
     sw
 }
+pub fn markdown(src: &str) -> (Cow<'_, str>, Options) {
+    let text = normalize_math(crate::refs::citations(src));
+    let opts = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_MATH
+        | Options::ENABLE_TASKLISTS;
+    (text, opts)
+}
 pub fn body(src: &str, style: Style, dir: &std::path::Path) -> Panel {
+    let (text, opts) = markdown(src);
+    events(
+        &Parser::new_ext(&text, opts).collect::<Vec<_>>(),
+        style,
+        dir,
+    )
+}
+
+pub fn events(events: &[pulldown_cmark::Event<'_>], style: Style, dir: &std::path::Path) -> Panel {
     let blue = if style.theme == 2 {
         "#94c6ff"
     } else {
         "#175fb5"
     };
     let out = Panel::new(Vertical, 12);
-    let text = normalize_math(&crate::refs::citations(src));
-    let opts = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_MATH
-        | Options::ENABLE_TASKLISTS;
     let mut buf = String::new();
     let mut pics = vec![];
     let mut language = None;
@@ -486,7 +552,7 @@ pub fn body(src: &str, style: Style, dir: &std::path::Path) -> Panel {
             }
         };
     }
-    for e in Parser::new_ext(&text, opts) {
+    for (index, e) in events.iter().cloned().enumerate() {
         match e {
             Start(Tag::CodeBlock(kind)) => {
                 flush!();
@@ -514,7 +580,9 @@ pub fn body(src: &str, style: Style, dir: &std::path::Path) -> Panel {
             }
             InlineHtml(t)
                 if matches!(t.as_ref(), "<sup>" | "<sub>")
-                    && text.contains(&format!("</{}", &t[1..])) =>
+                    && events[index + 1..].iter().any(
+                        |e| matches!(e,InlineHtml(end) if end.strip_prefix("</")==Some(&t[1..])),
+                    ) =>
             {
                 scripts.push(if &*t == "<sup>" { "</sup>" } else { "</sub>" });
                 buf.push_str(&t);
@@ -536,6 +604,9 @@ pub fn body(src: &str, style: Style, dir: &std::path::Path) -> Panel {
             End(TagEnd::Heading(_)) => {
                 buf.push_str("</span>");
                 flush!();
+                if let Some(w) = out.last_child() {
+                    w.add_css_class("section-heading")
+                }
             }
             Start(Tag::Emphasis) => buf.push_str("<i>"),
             End(TagEnd::Emphasis) => buf.push_str("</i>"),
@@ -665,7 +736,16 @@ pub fn body(src: &str, style: Style, dir: &std::path::Path) -> Panel {
             End(TagEnd::Table) => out.append(&table_view(&table)),
             InlineMath(s) => {
                 if let Some(m) = crate::cjk::markup(&s) {
-                    buf.push_str(&m);
+                    if link.is_empty() {
+                        let w = label(&m);
+                        w.set_wrap(false);
+                        w.set_hexpand(false);
+                        w.set_tooltip_text(Some(&s));
+                        pics.push(InlineObject::Mixed(w.upcast()));
+                        buf.push('\u{fffc}');
+                    } else {
+                        buf.push_str(&m);
+                    }
                 } else if link.is_empty()
                     && let Some(part) = crate::cjk::mixed(&s)
                     && let Some(w) = math_part(
@@ -682,7 +762,7 @@ pub fn body(src: &str, style: Style, dir: &std::path::Path) -> Panel {
                 } else if link.is_empty()
                     && let Some(t) = math(&s, style, false)
                 {
-                    pics.push(InlineObject::Texture(t));
+                    pics.push(InlineObject::Texture(t, format!("{}{}{}", "$", s, "$")));
                     buf.push('\u{fffc}')
                 } else {
                     buf.push_str(&esc(&format!("{}{s}{}", "$", "$")))
@@ -698,6 +778,7 @@ pub fn body(src: &str, style: Style, dir: &std::path::Path) -> Panel {
                     grid.set_column_spacing(12);
                     grid.set_row_spacing(5);
                     grid.set_halign(gtk::Align::Center);
+                    grid.add_css_class("formula");
                     grid.set_tooltip_text(Some(&s));
                     let count = cases.rows.len() as i32;
                     let field = |m: &str| {
@@ -732,6 +813,7 @@ pub fn body(src: &str, style: Style, dir: &std::path::Path) -> Panel {
                         l.set_justify(gtk::Justification::Center);
                         l.set_margin_top(12);
                         l.set_margin_bottom(12);
+                        l.add_css_class("formula");
                         l.set_tooltip_text(Some(&s));
                         out.append(&l);
                     } else {
@@ -751,6 +833,7 @@ pub fn body(src: &str, style: Style, dir: &std::path::Path) -> Panel {
                         buf.push('\u{fffc}');
                     } else {
                         flush!();
+                        w.add_css_class("formula");
                         w.set_margin_top(6);
                         w.set_margin_bottom(6);
                         out.append(&scroll(&w));
@@ -763,10 +846,11 @@ pub fn body(src: &str, style: Style, dir: &std::path::Path) -> Panel {
                         let img = gtk::Picture::for_paintable(&t);
                         img.set_can_shrink(false);
                         img.set_halign(gtk::Align::Center);
+                        img.add_css_class("formula");
                         img.set_tooltip_text(Some(&s));
                         out.append(&scroll(&img))
                     } else {
-                        pics.push(InlineObject::Texture(t));
+                        pics.push(InlineObject::Texture(t, format!("{}{}{}", "$", s, "$")));
                         buf.push('\u{fffc}')
                     }
                 } else {
@@ -818,6 +902,7 @@ mod tests {
     }
     #[test]
     fn delimiters() {
+        assert!(matches!(markdown("普通文本，$x$").0, Cow::Borrowed(_)));
         assert_eq!(normalize_math(r"\(a\) 与 \[b\]"), "$a$ 与 $$b$$");
     }
 }
@@ -827,7 +912,7 @@ mod tests {
 #[ignore = "Run with SHIYE_SAMPLE set to a local Markdown file"]
 fn audit_sample() {
     let src = std::fs::read_to_string(std::env::var_os("SHIYE_SAMPLE").unwrap()).unwrap();
-    let text = normalize_math(&crate::refs::citations(&src));
+    let text = normalize_math(crate::refs::citations(&src));
     let mut counts = [0; 5];
     let mut failures = 0;
     for e in Parser::new_ext(

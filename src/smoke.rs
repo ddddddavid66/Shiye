@@ -1,12 +1,12 @@
 use super::*;
-fn wait() {
+pub(crate) fn wait() {
     let end = std::time::Instant::now() + std::time::Duration::from_millis(320);
     while std::time::Instant::now() < end {
         glib::MainContext::default().iteration(false);
         std::thread::sleep(std::time::Duration::from_millis(2))
     }
 }
-fn snapshot(u: &App, n: &str) {
+pub(crate) fn snapshot(u: &App, n: &str) {
     let Some(dir) = std::env::var_os("SHIYE_SHOTS") else {
         return;
     };
@@ -398,12 +398,6 @@ fn sample_ui() {
     wait();
     wait();
     snapshot(&u, "sample.png");
-    let body = u.rows.borrow()[0]
-        .first_child()
-        .unwrap()
-        .last_child()
-        .unwrap();
-
     fn inspect(w: &gtk::Widget, counts: &mut [usize; 5]) {
         if w.has_css_class("sheet") {
             counts[0] += 1;
@@ -449,43 +443,50 @@ fn sample_ui() {
         }
     }
     let mut counts = [0; 5];
-    inspect(&body, &mut counts);
-    println!("tables, code, display pictures, inline pictures, mixed formulas = {counts:?}");
-    let mut item = body.first_child();
     let mut table = 0;
-    while let Some(w) = item {
-        item = w.next_sibling();
-        let inner = w.first_child().and_then(|c| c.first_child());
-        let tooltip = w.tooltip_text().or_else(|| inner.as_ref()?.tooltip_text());
-        let name = if inner.is_some_and(|g| g.has_css_class("sheet")) {
-            table += 1;
-            format!("table{table}")
-        } else if let Some(t) = tooltip {
-            if t.contains("bmatrix") {
-                "matrix".into()
-            } else if t.contains("infty") {
-                "integral".into()
-            } else if t.contains("cases") {
-                "cases".into()
-            } else if t.contains("均值") || t.contains("时间复杂度") {
-                "boxed".into()
-            } else if t.contains("需要") {
-                "times".into()
+    let count = u.viewport.sections.borrow()[0].pieces.len();
+    for j in 0..count {
+        u.restore_segment(Some(0), None, Some(j));
+        wait();
+        let body = u.viewport.sections.borrow()[0]
+            .part(j)
+            .expect("requested sample segment");
+        inspect(body.upcast_ref(), &mut counts);
+        let mut item = body.first_child();
+        while let Some(w) = item {
+            item = w.next_sibling();
+            let inner = w.first_child().and_then(|c| c.first_child());
+            let tooltip = w.tooltip_text().or_else(|| inner.as_ref()?.tooltip_text());
+            let name = if inner.is_some_and(|g| g.has_css_class("sheet")) {
+                table += 1;
+                format!("table{table}")
+            } else if let Some(t) = tooltip {
+                if t.contains("bmatrix") {
+                    "matrix".into()
+                } else if t.contains("infty") {
+                    "integral".into()
+                } else if t.contains("cases") {
+                    "cases".into()
+                } else if t.contains("均值") || t.contains("时间复杂度") {
+                    "boxed".into()
+                } else if t.contains("需要") {
+                    "times".into()
+                } else {
+                    continue;
+                }
             } else {
                 continue;
+            };
+            if table > 4 {
+                continue;
             }
-        } else {
-            continue;
-        };
-        if table > 4 {
-            continue;
+            let y = w.compute_bounds(&u.page).unwrap().y();
+            u.scroll.vadjustment().set_value(y as f64 - 100.);
+            wait();
+            snapshot(&u, &format!("{name}.png"));
         }
-        let y = w.compute_bounds(&u.page).unwrap().y();
-        u.scroll.vadjustment().set_value(y as f64 - 100.);
-        wait();
-        snapshot(&u, &format!("{name}.png"));
     }
-
+    println!("tables, code, display pictures, inline pictures, mixed formulas = {counts:?}");
     if src.trim() == include_str!("../examples/mixed.md").trim() {
         assert_eq!(counts[0], 4);
         assert_eq!(counts[3], 21);
